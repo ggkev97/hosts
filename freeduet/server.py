@@ -34,7 +34,7 @@ class Capture(threading.Thread):
         self.frame = None
         self.seq = 0
 
-    def cmd(self):
+    def source_args(self):
         sysname = platform.system()
         if sysname == "Linux":
             src = ["-f", "x11grab", "-framerate", str(self.fps),
@@ -50,15 +50,17 @@ class Capture(threading.Thread):
                    "-vf", f"crop={self.w}:{self.h}:{self.x}:{self.y}"]
         else:
             sys.exit(f"unsupported platform {sysname}")
-        return (["ffmpeg", "-loglevel", "error", "-fflags", "nobuffer"] + src +
-                ["-q:v", str(self.quality), "-f", "image2pipe",
-                 "-vcodec", "mjpeg", "pipe:1"])
+        return ["ffmpeg", "-loglevel", "error", "-fflags", "nobuffer"] + src
+
+    def cmd(self):
+        return self.source_args() + ["-q:v", str(self.quality), "-f", "image2pipe",
+                                     "-vcodec", "mjpeg", "pipe:1"]
 
     def run(self):
         proc = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE)
         buf = b""
         while True:
-            chunk = proc.stdout.read(65536)
+            chunk = proc.stdout.read1(65536)
             if not chunk:
                 sys.exit("ffmpeg exited (is the display/region valid?)")
             buf += chunk
@@ -72,6 +74,57 @@ class Capture(threading.Thread):
                     self.seq += 1
                     self.cond.notify_all()
                 buf = buf[e + 2:]
+
+
+class H264Capture(Capture):
+    """H.264 in fragmented MP4 (for Media Source Extensions in the browser).
+
+    Keeps the init segment (ftyp+moov) for late joiners; each moof+mdat pair is
+    one keyframe-aligned fragment.
+    """
+
+    def __init__(self, *a, encoder="libx264", bitrate="8M"):
+        super().__init__(*a)
+        self.encoder, self.bitrate = encoder, bitrate
+        self.init = None
+        self.codec = None
+
+    def cmd(self):
+        enc = (["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"]
+               if self.encoder == "libx264" else ["-c:v", self.encoder])
+        return self.source_args() + ["-pix_fmt", "yuv420p"] + enc + [
+            "-b:v", self.bitrate, "-g", str(max(1, self.fps // 2)),
+            "-bf", "0", "-f", "mp4",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"]
+
+    def run(self):
+        proc = subprocess.Popen(self.cmd(), stdout=subprocess.PIPE)
+        buf, boxes = b"", []
+        while True:
+            chunk = proc.stdout.read1(65536)
+            if not chunk:
+                sys.exit("ffmpeg exited (is the display/region valid?)")
+            buf += chunk
+            while len(buf) >= 8:
+                size = int.from_bytes(buf[:4], "big")
+                if size < 8 or len(buf) < size:
+                    break
+                kind, box, buf = buf[4:8], buf[:size], buf[size:]
+                if self.init is None:
+                    boxes.append(box)
+                    if kind == b"moov":
+                        self.init = b"".join(boxes)
+                        i = self.init.find(b"avcC")
+                        self.codec = "avc1." + self.init[i + 5:i + 8].hex() if i >= 0 else "avc1.42E01F"
+                        boxes = []
+                    continue
+                boxes.append(box)
+                if kind == b"mdat":  # moof+mdat complete = one fragment
+                    with self.cond:
+                        self.frame = b"".join(boxes)
+                        self.seq += 1
+                        self.cond.notify_all()
+                    boxes = []
 
 
 def inject(cap, ev, token_ok=True):
@@ -125,6 +178,34 @@ def make_handler(cap, token):
                             + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n")
                 except (BrokenPipeError, ConnectionResetError):
                     return
+            if path == "/h264" and isinstance(cap, H264Capture):
+                with cap.cond:
+                    cap.cond.wait_for(lambda: cap.init is not None, 10)
+                if cap.init is None:
+                    self.send_error(503)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("X-Codec", cap.codec)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                last = cap.seq  # join at the next keyframe fragment
+                try:
+                    self.wfile.write(cap.init)
+                    while True:
+                        with cap.cond:
+                            cap.cond.wait_for(lambda: cap.seq != last, 5)
+                            frag, last = cap.frame, cap.seq
+                        self.wfile.write(frag)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            if path == "/mode":
+                body = b"h264" if isinstance(cap, H264Capture) else b"mjpeg"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             f = WEB / ("index.html" if path == "/" else path.lstrip("/"))
             if f.is_file() and WEB in f.resolve().parents:
                 data = f.read_bytes()
@@ -160,6 +241,11 @@ def main():
                     help="WxH+X+Y of desktop area to share")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--quality", type=int, default=5, help="JPEG q:v, 2=best 31=worst")
+    ap.add_argument("--codec", choices=["mjpeg", "h264"], default="mjpeg",
+                    help="h264 uses far less bandwidth (needs a browser with H.264 MSE)")
+    ap.add_argument("--encoder", default="libx264",
+                    help="h264 encoder: libx264, h264_nvenc, h264_vaapi, ...")
+    ap.add_argument("--bitrate", default="8M", help="h264 bitrate")
     ap.add_argument("--display", default=":0.0", help="X11 display (Linux)")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--token", default="", help="optional shared secret")
@@ -173,7 +259,9 @@ def main():
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found on PATH")
 
-    cap = Capture(w, h, x, y, a.fps, a.quality, a.display)
+    args = (w, h, x, y, a.fps, a.quality, a.display)
+    cap = (H264Capture(*args, encoder=a.encoder, bitrate=a.bitrate)
+           if a.codec == "h264" else Capture(*args))
     cap.start()
     srv = ThreadingHTTPServer((a.bind, a.port), make_handler(cap, a.token))
     suffix = f"/?t={a.token}" if a.token else "/"

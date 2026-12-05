@@ -4,21 +4,53 @@
 <title>FreeDuet</title>
 <style>
 html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}
-#s{width:100vw;height:100vh;object-fit:contain;display:block;user-select:none;-webkit-user-drag:none}
+#s,#v{width:100vw;height:100vh;object-fit:contain;display:block;user-select:none;-webkit-user-drag:none}
+#v{position:fixed;inset:0;object-fit:contain;pointer-events:none}
 #fs{position:fixed;top:8px;right:8px;opacity:.35;padding:8px 12px;font:14px sans-serif}
 </style></head><body>
-<img id="s" alt="">
+<img id="s" alt=""><video id="v" muted autoplay playsinline hidden></video>
 <button id="fs">Fullscreen</button>
 <script>
 const q = new URLSearchParams(location.search), t = q.get("t") || "";
 const img = document.getElementById("s");
-img.src = "/stream" + (t ? "?t=" + encodeURIComponent(t) : "");
-img.onerror = () => setTimeout(() => img.src = img.src.split("#")[0] + "#" + Date.now(), 1000);
+const tq = t ? "?t=" + encodeURIComponent(t) : "";
+const vid = document.getElementById("v");
+function startMjpeg() {
+  img.src = "/stream" + tq;
+  img.onerror = () => setTimeout(() => img.src = img.src.split("#")[0] + "#" + Date.now(), 1000);
+}
+async function startH264() {
+  const res = await fetch("/h264" + tq);
+  const codec = res.headers.get("X-Codec");
+  const mime = `video/mp4; codecs="${codec}"`;
+  if (!window.MediaSource || !MediaSource.isTypeSupported(mime)) throw new Error("no H.264 MSE");
+  const ms = new MediaSource(); vid.src = URL.createObjectURL(ms); vid.hidden = false;
+  await new Promise(r => ms.addEventListener("sourceopen", r, { once: true }));
+  const sb = ms.addSourceBuffer(mime), q = [], reader = res.body.getReader();
+  const pump = () => { if (!sb.updating && q.length) sb.appendBuffer(q.shift()); };
+  sb.addEventListener("updateend", () => {
+    pump();
+    if (sb.buffered.length) {  // stay near the live edge, drop old data
+      const end = sb.buffered.end(sb.buffered.length - 1);
+      if (end - vid.currentTime > 0.4) vid.currentTime = end - 0.05;
+      if (vid.currentTime - sb.buffered.start(0) > 10 && !sb.updating) sb.remove(0, vid.currentTime - 5);
+    }
+  });
+  vid.play().catch(() => {});
+  for (;;) { const { done, value } = await reader.read(); if (done) break; q.push(value); pump(); }
+}
+(async () => {
+  const mode = await (await fetch("/mode" + tq)).text();
+  if (mode === "h264") {
+    try { await startH264(); return; } catch (e) { console.warn(e); vid.hidden = true; }
+    document.title = "FreeDuet (H.264 unsupported - restart server without --codec h264)";
+  } else startMjpeg();
+})();
 document.getElementById("fs").onclick = () => document.documentElement.requestFullscreen();
 
 // Map a pointer position to 0..1 within the letterboxed image.
 function norm(e) {
-  const r = img.getBoundingClientRect(), nw = img.naturalWidth || r.width, nh = img.naturalHeight || r.height;
+  const r = img.getBoundingClientRect(), nw = (vid.hidden ? img.naturalWidth : vid.videoWidth) || r.width, nh = (vid.hidden ? img.naturalHeight : vid.videoHeight) || r.height;
   const k = Math.min(r.width / nw, r.height / nh), w = nw * k, h = nh * k;
   const ox = r.left + (r.width - w) / 2, oy = r.top + (r.height - h) / 2;
   return { x: Math.min(1, Math.max(0, (e.clientX - ox) / w)), y: Math.min(1, Math.max(0, (e.clientY - oy) / h)) };

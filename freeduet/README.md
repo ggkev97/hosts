@@ -8,6 +8,8 @@ Use a tablet or phone as an extra display. It has no accounts, no plans and no l
 
 Requires `ffmpeg`. Touch forwarding on Linux also requires `xdotool`.
 
+`--codec h264` streams H.264 instead of MJPEG, which uses much less Wi-Fi bandwidth. Use `--encoder h264_nvenc` or `h264_vaapi` for hardware encoding, and `--bitrate` to tune it. The browser plays it through Media Source Extensions. It needs a browser with H.264 support, and Safari on iPad is the likeliest to work. MJPEG remains the default because it works everywhere.
+
 Mouse and touch events are forwarded. Scrolling works. Frame rate and quality are set by the flags.
 
 Not built yet: pressure-sensitive Apple Pencil input, a USB (wired) transport, audio, and touch injection on Windows and macOS.
